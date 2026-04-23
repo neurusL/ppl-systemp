@@ -1,11 +1,39 @@
 open Core
 open Syntax
 
+open Z3
+
+(* --- Z3 GLOBAL SETUP --- *)
+let z3_ctx = mk_context []
+let z3_solver = Solver.mk_solver z3_ctx None
+let v_sym = Symbol.mk_string z3_ctx "v" (* The reserved variable to describe
+{ v : typ | pred(v) }*)
+
+(* Global list to store Verification Conditions (VCs) *)
+let vcs : Expr.expr list ref = ref []
+
+(* Helper: Create a fresh Liquid Variable (uninterpreted function) *)
+let kappa_count = ref 0
+let mk_kappa () =
+  incr kappa_count;
+  let name = "kappa_" ^ string_of_int !kappa_count in
+  FuncDecl.mk_func_decl_s z3_ctx name [Arithmetic.Real.mk_sort z3_ctx] (Boolean.mk_sort z3_ctx)
+
+(* --- DATA STRUCTURES --- *)
+module RefinedTyp = struct
+  type t = {
+    base : Typ.t;
+    pred : Expr.expr; 
+  }
+end
+
 module Statics_error = struct
   type t =
     | Xvar_not_found of Exp.Var.t
+    | Xvar_refined_not_found of Exp.Var.t
     | Xnot_an_arrow of Typ.t
     | Xtype_mismatch of { expected : Typ.t; found : Typ.t }
+    | Xliquid_violation of string
     | Xprim of { prim : Prim.Op.t; args : Typ.t list }
     | Xlabel_type of { label : Label.t; expected : Typ.t; found : Typ.t }
     | Xlabel_missing of { label : Label.t; typ : Typ.t }
@@ -135,30 +163,62 @@ let dist_type dist =
   | Dgamma -> (t_prod [ ("shape", t_float); ("scale", t_float) ], t_float)
   | Dbeta -> (t_prod [ ("a", t_float); ("b", t_float) ], t_float)
 
-let rec syn_t gamma e =
+let rec syn_t gamma liquid_env e =
+  let open RefinedTyp in
+
   let lookup x = match Map.find gamma x with Some t -> t | None -> raise (E (Xvar_not_found x)) in
   let bind l =
     let f gamma (x, t) = Map.add_exn gamma ~key:x ~data:t in
     List.fold ~f l ~init:gamma
   in
+  
+  let v_expr = Expr.mk_const z3_ctx v_sym (Arithmetic.Real.mk_sort z3_ctx) in
+  let true_pred = Boolean.mk_true z3_ctx in
+
   match Exp.out e with
-  | Evar x -> lookup x
+  | Evar x -> 
+      let base_t = match Map.find gamma x with Some t -> t | None -> raise (E (Xvar_not_found x)) in
+      let refinement = Map.find liquid_env x with Some t -> t | None -> raise (E (Xvar_refined_not_found x)) in
+      { base = base_t; pred = refinement }
+
   | Econst c ->
-      Typ.base
-        begin match c with Cint _ -> Typ.Bint | Cfloat _ -> Typ.Bfloat | Cstring _ -> Typ.Bstring
-        end
+      let base_t = Typ.base (match c with Cint _ -> Typ.Bint | Cfloat _ -> Typ.Bfloat | Cstring _ -> Typ.Bstring) in
+      let pred = match c with
+        | Cfloat f -> 
+            let f_val = Arithmetic.Real.mk_numeral_s z3_ctx (Float.to_string f) in
+            Boolean.mk_eq z3_ctx v_expr f_val
+        | Cint n ->
+            let n_val = Arithmetic.Integer.mk_numeral_i z3_ctx n in
+            Boolean.mk_eq z3_ctx v_expr n_val
+        | _ -> true_pred (* we don't refine string constants *)
+      in
+      { base = base_t; pred = pred }
+
   | Elam { argv; argt; body } ->
-      let rest = syn_t (bind [ (argv, argt) ]) body in
-      Typ.arr ~argt ~rest
+      (* We assign a Liquid Variable kappa to the argument *)
+      let kappa = mk_kappa () in
+      let z3_argv = Expr.mk_const_s z3_ctx (Exp.Var.to_string argv) (Arithmetic.Real.mk_sort z3_ctx) in
+      let kappa_pred = FuncDecl.apply kappa [z3_argv] in
+      
+      let gamma' = Map.set gamma ~key:argv ~data:argt in
+      let l_env' = Map.set liquid_env ~key:argv ~data:kappa_pred in
+      
+      let body_res = syn_t gamma' l_env' body in
+      { base = Typ.arr ~argt ~rest:res.base; pred = true_pred } 
+      (* TODO: check it's true pred or not! *)
+
   | Eapp { func; arg } ->
+      let f_refined = syn_t gamma liquid_env func in
+      let a_refined = syn_t gamma liquid_env arg in
       let argt, rest =
-        match Typ.out @@ syn_t gamma func with
+        match Typ.out f_refined.base with
         | Typ.Tarr { argt; rest } -> (argt, rest)
         | t -> raise (E (Xnot_an_arrow (Typ.into t)))
       in
-      let t_arg = syn_t gamma arg in
-      let _ = unify argt t_arg in
-      rest
+      let _ = unify argt a_refined.base in
+      let _ = add_vc a_refined.pred f_refined.pred in
+      { base = rest; pred = true_pred }
+      
   | Eprimapp { prim; args } ->
       let arg_types =
         let f = syn_t gamma in
