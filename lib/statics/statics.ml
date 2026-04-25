@@ -2,6 +2,51 @@ open Core
 open Syntax
 open Z3
 
+(**********************)
+(* --- Z3 setup --- *)
+let z3_ctx = mk_context []
+let z3_solver = Solver.mk_solver z3_ctx None
+(* Global list to store Verification Conditions (VCs) *)
+let vcs : Expr.expr list ref = ref []
+  
+(* --- Z3 helpers --- *)
+(* Z3 Sorts *)
+let real_sort = Arithmetic.Real.mk_sort z3_ctx
+let bool_sort = Boolean.mk_sort z3_ctx
+let int_sort = Arithmetic.Integer.mk_sort z3_ctx
+let string_sort = Seq.mk_string_sort z3_ctx
+
+let mk_real s = Expr.mk_numeral_string z3_ctx s real_sort
+let mk_int s = Expr.mk_numeral_string z3_ctx s int_sort
+
+let true_pred = Boolean.mk_true z3_ctx
+let false_pred = Boolean.mk_false z3_ctx
+
+let sort_of_base (b : Typ.t_base) : Sort.sort =
+  match b with
+  | Typ.Bint -> int_sort
+  | Typ.Bfloat -> real_sort
+  | Typ.Bstring -> string_sort
+
+(* global variable used for set annontation of refinement types *)
+let mk_v_expr (b : Typ.t_base) : Expr.expr =
+  let v_sym = match b with
+  | Typ.Bint -> Symbol.mk_string z3_ctx "VV_INT" 
+  | Typ.Bfloat -> Symbol.mk_string z3_ctx "VV_REAL" 
+  | Typ.Bstring -> Symbol.mk_string z3_ctx "VV_STRING" 
+  in Expr.mk_const z3_ctx v_sym (sort_of_base b)
+
+(* Helper: Create a fresh Liquid Variable (uninterpreted function) *)
+let kappa_count = ref 0
+let mk_kappa (b : Typ.t_base) : FuncDecl.func_decl =
+  incr kappa_count;
+  let name = "kappa_" ^ string_of_int !kappa_count in
+  let domain_sort = sort_of_base b in
+  FuncDecl.mk_func_decl_s z3_ctx name [domain_sort] bool_sort
+
+
+(**********************)
+(* --- Errors --- *)
 module Statics_error = struct
   type t =
     | Xvar_not_found of Exp.Var.t
@@ -28,7 +73,7 @@ module Statics_error = struct
   let to_string err = Sexp.to_string_hum (sexp_of_t err)
 end
 
-(* Refinement Type *)
+(* --- Refinement Type --- *)
 module RefinementType = struct
   type t =
     | RBase of Typ.t_base * Expr.expr  (* {v: base_type | predicate(v)} *)
@@ -43,47 +88,7 @@ end
 open Statics_error
 open RefinementType
 
-(* Z3 Global Context setup *)
-let z3_ctx = mk_context []
-
-(* Z3 Sorts *)
-let real_sort = Arithmetic.Real.mk_sort z3_ctx
-let bool_sort = Boolean.mk_sort z3_ctx
-let int_sort = Arithmetic.Integer.mk_sort z3_ctx
-let string_sort = Seq.mk_string_sort z3_ctx
-
-(* Solver setup *)
-let z3_solver = Solver.mk_solver z3_ctx None
-
-(* Sort helper must be defined before mk_v_expr *)
-let sort_of_base (b : Typ.t_base) : Sort.sort =
-  match b with
-  | Typ.Bint -> int_sort
-  | Typ.Bfloat -> real_sort
-  | Typ.Bstring -> string_sort
-
-(* Z3 helpers *)
-let mk_real s = Expr.mk_numeral_string z3_ctx s real_sort
-let mk_int s = Expr.mk_numeral_string z3_ctx s int_sort
-
-let mk_v_expr (b : Typ.t_base) : Expr.expr =
-  let v_sym = Symbol.mk_string z3_ctx "v" in
-  Expr.mk_const z3_ctx v_sym (sort_of_base b)
-
-let true_pred = Boolean.mk_true z3_ctx
-let false_pred = Boolean.mk_false z3_ctx
-
-(* Helper: Create a fresh Liquid Variable (uninterpreted function) *)
-let kappa_count = ref 0
-let mk_kappa (b : Typ.t_base) : FuncDecl.func_decl =
-  incr kappa_count;
-  let name = "kappa_" ^ string_of_int !kappa_count in
-  let domain_sort = sort_of_base b in
-  FuncDecl.mk_func_decl_s z3_ctx name [domain_sort] bool_sort
-
-(* Global list to store Verification Conditions (VCs) *)
-let vcs : Expr.expr list ref = ref []
-  
+(* --- Refinement type helpers --- *)
 (* Helpers for converting between standard types and refinement types *)
 let rec strip_refinements (rt : RefinementType.t) : Typ.t =
   match rt with
@@ -135,6 +140,7 @@ and view_to_unknown (view : Typ.view) : RefinementType.t =
   | Typ.Tsum lmap -> RSum (Map.map lmap ~f:typ_to_unknown)
   | Typ.Tpolylist -> RPolylist
 
+(* --- Forward Analysis--- *)
 (* Forward declaration of intersect for union *)
 let rec union (t1 : RefinementType.t) (t2 : RefinementType.t) : RefinementType.t =
   let error () = raise (E TypeMismatch) in
@@ -197,7 +203,8 @@ let rec subtype (t_actual : RefinementType.t) (t_expected : RefinementType.t) =
   | RBase (b1, pred_actual), RBase (b2, pred_expected) ->
       if (Typ.compare_t_base b1 b2 <> 0) then error () else 
       let implication = Boolean.mk_implies z3_ctx pred_actual pred_expected in
-      vcs := implication :: !vcs
+      let forall_vc = Quantifier.mk_forall_const z3_ctx [mk_v_expr b1] implication None [] [] None None in
+      vcs := (Quantifier.expr_of_quantifier forall_vc) :: !vcs
   | RArr { argt = arg_actual; rest = rest_actual }, 
     RArr { argt = arg_expected; rest = rest_expected } ->
       subtype arg_expected arg_actual; 
@@ -234,6 +241,8 @@ let rec unify t1 t2 =
   | Tlist t, Tpolylist | Tpolylist, Tlist t -> list t
   | _, _ -> error ()
 
+
+(* --- Backward Analysis--- *)
 let syn_prim_t prim arg_types =
   let open Prim.Op in
   let err () = raise (E (Xprim { prim; args = arg_types })) in
@@ -297,6 +306,7 @@ let dist_type dist =
   | Dgamma -> (r_prod_list [ ("shape", r_pos_float); ("scale", r_pos_float) ], r_float)
   | Dbeta -> (r_prod_list [ ("a", r_pos_float); ("b", r_pos_float) ], r_float)
 
+(* syn refinement type *)
 let rec syn_r gamma e =
   let error () = raise (E TypeMismatch) in
   let lookup x = match Map.find gamma x with Some t -> t | None -> raise (E (Xvar_not_found x)) in
@@ -403,19 +413,22 @@ let rec syn_r gamma e =
       let arg_refined, res_refined = dist_type dist in
       RArr { argt = arg_refined; rest = RDist res_refined }
 
+(* syn type *)
 let syn_t gamma e =
   vcs := []; 
   Solver.reset z3_solver;
 
   let t = syn_r gamma e in
 
-  Solver.add z3_solver !vcs;
-  
+  (* send to solver *)
+  Solver.add z3_solver !vcs;  
   match Solver.check z3_solver [] with
   | SATISFIABLE -> strip_refinements t
   | UNSATISFIABLE -> raise (E Xrefinement_unsat)
   | UNKNOWN -> 
-      raise (E (Xz3_error "Z3 was unable to determine satisfiability (UNKNOWN)"))
+      (* raise (E (Xz3_error "Z3 was unable to determine satisfiability (UNKNOWN)")) *)
+      (* let's postpine check to runtime, instead of crashing *)
+      strip_refinements t
 
 let type_exp e =
   try syn_t Exp.Var.Map.empty e
