@@ -1,39 +1,12 @@
 open Core
 open Syntax
-
 open Z3
-
-(* --- Z3 GLOBAL SETUP --- *)
-let z3_ctx = mk_context []
-let z3_solver = Solver.mk_solver z3_ctx None
-let v_sym = Symbol.mk_string z3_ctx "v" (* The reserved variable to describe
-{ v : typ | pred(v) }*)
-
-(* Global list to store Verification Conditions (VCs) *)
-let vcs : Expr.expr list ref = ref []
-
-(* Helper: Create a fresh Liquid Variable (uninterpreted function) *)
-let kappa_count = ref 0
-let mk_kappa () =
-  incr kappa_count;
-  let name = "kappa_" ^ string_of_int !kappa_count in
-  FuncDecl.mk_func_decl_s z3_ctx name [Arithmetic.Real.mk_sort z3_ctx] (Boolean.mk_sort z3_ctx)
-
-(* --- DATA STRUCTURES --- *)
-module RefinedTyp = struct
-  type t = {
-    base : Typ.t;
-    pred : Expr.expr; 
-  }
-end
 
 module Statics_error = struct
   type t =
     | Xvar_not_found of Exp.Var.t
-    | Xvar_refined_not_found of Exp.Var.t
     | Xnot_an_arrow of Typ.t
     | Xtype_mismatch of { expected : Typ.t; found : Typ.t }
-    | Xliquid_violation of string
     | Xprim of { prim : Prim.Op.t; args : Typ.t list }
     | Xlabel_type of { label : Label.t; expected : Typ.t; found : Typ.t }
     | Xlabel_missing of { label : Label.t; typ : Typ.t }
@@ -44,6 +17,10 @@ module Statics_error = struct
     | Xcase_missing of { lable : Label.t; typ : Typ.t }
     | Xnot_string of Typ.t
     | Xnot_dist of Typ.t
+    (* Z3 and Refinement specific errors *)
+    | TypeMismatch
+    | Xrefinement_unsat
+    | Xz3_error of string
   [@@deriving sexp]
 
   exception E of t
@@ -51,7 +28,190 @@ module Statics_error = struct
   let to_string err = Sexp.to_string_hum (sexp_of_t err)
 end
 
+(* Refinement Type *)
+module RefinementType = struct
+  type t =
+    | RBase of Typ.t_base * Expr.expr  (* {v: base_type | predicate(v)} *)
+    | RArr of { argt : t; rest : t }    (* x:t1 -> t2 *)
+    | RDist of t
+    | RList of t
+    | RProd of t Label.Map.t
+    | RSum of t Label.Map.t
+    | RPolylist
+end
+
 open Statics_error
+open RefinementType
+
+(* Z3 Global Context setup *)
+let z3_ctx = mk_context []
+
+(* Z3 Sorts *)
+let real_sort = Arithmetic.Real.mk_sort z3_ctx
+let bool_sort = Boolean.mk_sort z3_ctx
+let int_sort = Arithmetic.Integer.mk_sort z3_ctx
+let string_sort = Seq.mk_string_sort z3_ctx
+
+(* Solver setup *)
+let z3_solver = Solver.mk_solver z3_ctx None
+
+(* Sort helper must be defined before mk_v_expr *)
+let sort_of_base (b : Typ.t_base) : Sort.sort =
+  match b with
+  | Typ.Bint -> int_sort
+  | Typ.Bfloat -> real_sort
+  | Typ.Bstring -> string_sort
+
+(* Z3 helpers *)
+let mk_real s = Expr.mk_numeral_string z3_ctx s real_sort
+let mk_int s = Expr.mk_numeral_string z3_ctx s int_sort
+
+let mk_v_expr (b : Typ.t_base) : Expr.expr =
+  let v_sym = Symbol.mk_string z3_ctx "v" in
+  Expr.mk_const z3_ctx v_sym (sort_of_base b)
+
+let true_pred = Boolean.mk_true z3_ctx
+let false_pred = Boolean.mk_false z3_ctx
+
+(* Helper: Create a fresh Liquid Variable (uninterpreted function) *)
+let kappa_count = ref 0
+let mk_kappa (b : Typ.t_base) : FuncDecl.func_decl =
+  incr kappa_count;
+  let name = "kappa_" ^ string_of_int !kappa_count in
+  let domain_sort = sort_of_base b in
+  FuncDecl.mk_func_decl_s z3_ctx name [domain_sort] bool_sort
+
+(* Global list to store Verification Conditions (VCs) *)
+let vcs : Expr.expr list ref = ref []
+  
+(* Helpers for converting between standard types and refinement types *)
+let rec strip_refinements (rt : RefinementType.t) : Typ.t =
+  match rt with
+  | RBase (b, _) -> Typ.base b
+  | RArr { argt; rest } -> Typ.arr ~argt:(strip_refinements argt) ~rest:(strip_refinements rest)
+  | RList t -> Typ.list (strip_refinements t)
+  | RDist t -> Typ.dist (strip_refinements t)
+  | RProd lmap -> Typ.prod (Map.map lmap ~f:strip_refinements)
+  | RSum lmap -> Typ.sum (Map.map lmap ~f:strip_refinements)
+  | RPolylist -> Typ.polylist
+
+let rec typ_to_top (typ : Typ.t) : RefinementType.t =
+  match Typ.out typ with
+  | Typ.Tbase b -> RBase (b, true_pred)
+  | Typ.Tarr { argt; rest } -> RArr { argt = typ_to_top argt; rest = typ_to_top rest }
+  | Typ.Tlist t -> RList (typ_to_top t)
+  | Typ.Tdist t -> RDist (typ_to_top t)
+  | Typ.Tprod lmap -> RProd (Map.map lmap ~f:typ_to_top)
+  | Typ.Tsum lmap -> RSum (Map.map lmap ~f:typ_to_top)
+  | Typ.Tpolylist -> RPolylist
+
+let rec typ_to_bottom (typ : Typ.t) : RefinementType.t =
+  match Typ.out typ with
+  | Typ.Tbase b -> RBase (b, false_pred)
+  | Typ.Tarr { argt; rest } -> RArr { argt = typ_to_bottom argt; rest = typ_to_bottom rest }
+  | Typ.Tlist t -> RList (typ_to_bottom t)
+  | Typ.Tdist t -> RDist (typ_to_bottom t)
+  | Typ.Tprod lmap -> RProd (Map.map lmap ~f:typ_to_bottom)
+  | Typ.Tsum lmap -> RSum (Map.map lmap ~f:typ_to_bottom)
+  | Typ.Tpolylist -> RPolylist
+
+let rec typ_to_unknown (typ : Typ.t) : RefinementType.t =
+  view_to_unknown (Typ.out typ)
+and view_to_unknown (view : Typ.view) : RefinementType.t =
+  match view with
+  | Typ.Tbase b ->
+      let kappa_decl = mk_kappa b in
+      let v_typed = mk_v_expr b in
+      let kappa_app = Expr.mk_app z3_ctx kappa_decl [v_typed] in
+      RBase (b, kappa_app)
+  | Typ.Tarr { argt; rest } ->
+      RArr { 
+        argt = typ_to_unknown argt; 
+        rest = typ_to_unknown rest 
+      }
+  | Typ.Tlist t -> RList (typ_to_unknown t)
+  | Typ.Tdist t -> RDist (typ_to_unknown t)
+  | Typ.Tprod lmap -> RProd (Map.map lmap ~f:typ_to_unknown)
+  | Typ.Tsum lmap -> RSum (Map.map lmap ~f:typ_to_unknown)
+  | Typ.Tpolylist -> RPolylist
+
+(* Forward declaration of intersect for union *)
+let rec union (t1 : RefinementType.t) (t2 : RefinementType.t) : RefinementType.t =
+  let error () = raise (E TypeMismatch) in
+  let union_map m1 m2 = Map.mapi m1 ~f:(fun ~key ~data:v1 ->
+        match Map.find m2 key with
+        | Some v2 -> union v1 v2
+        | None -> error ())
+  in
+  match t1, t2 with
+  | RBase (b1, p1), RBase (b2, p2) ->
+      if Typ.compare_t_base b1 b2 <> 0 then error ();
+      let union_pred = Boolean.mk_or z3_ctx [p1; p2] in
+      RBase (b1, union_pred)
+  | RArr { argt = a1; rest = r1 }, RArr { argt = a2; rest = r2 } ->
+      let argt_intersect = intersect a1 a2 in
+      let rest_union = union r1 r2 in
+      RArr { argt = argt_intersect; rest = rest_union }
+  | RList elem1, RList elem2 -> RList (union elem1 elem2)
+  | RDist elem1, RDist elem2 -> RDist (union elem1 elem2)
+  | RProd m1, RProd m2 -> RProd (union_map m1 m2)
+  | RSum m1, RSum m2 ->  RSum (union_map m1 m2)
+  | RPolylist, RPolylist -> RPolylist
+  | RPolylist, RList t | RList t, RPolylist -> RList t
+  | _, _ -> error ()
+
+and intersect (t1 : RefinementType.t) (t2 : RefinementType.t) : RefinementType.t =
+  let error () = raise (E TypeMismatch) in
+  let intersect_map m1 m2 = Map.mapi m1 ~f:(fun ~key ~data:v1 ->
+        match Map.find m2 key with
+        | Some v2 -> intersect v1 v2
+        | None -> error ())
+  in
+  match t1, t2 with
+  | RBase (b1, p1), RBase (b2, p2) ->
+      if Typ.compare_t_base b1 b2 <> 0 then error ();
+      let intersect_pred = Boolean.mk_and z3_ctx [p1; p2] in
+      RBase (b1, intersect_pred)
+  | RArr { argt = a1; rest = r1 }, RArr { argt = a2; rest = r2 } ->
+      let argt_union = union a1 a2 in
+      let rest_intersect = intersect r1 r2 in
+      RArr { argt = argt_union; rest = rest_intersect }
+  | RList elem1, RList elem2 -> RList (intersect elem1 elem2)
+  | RDist elem1, RDist elem2 -> RDist (intersect elem1 elem2)
+  | RProd m1, RProd m2 -> RProd (intersect_map m1 m2)
+  | RSum m1, RSum m2 -> RSum (intersect_map m1 m2)
+  | RPolylist, RList _ | RList _, RPolylist -> RPolylist
+  | RPolylist, RPolylist -> RPolylist
+  | _, _ -> error ()
+
+let rec subtype (t_actual : RefinementType.t) (t_expected : RefinementType.t) =
+  let error () = raise (E TypeMismatch) in
+  let subtype_map ts_actual ts_expected =
+    Map.iteri ts_expected ~f:(fun ~key ~data:t_exp -> 
+      match Map.find ts_actual key with 
+      | None -> error () 
+      | Some t_act -> subtype t_act t_exp
+    )
+  in
+  match t_actual, t_expected with
+  | RBase (b1, pred_actual), RBase (b2, pred_expected) ->
+      if (Typ.compare_t_base b1 b2 <> 0) then error () else 
+      let implication = Boolean.mk_implies z3_ctx pred_actual pred_expected in
+      vcs := implication :: !vcs
+  | RArr { argt = arg_actual; rest = rest_actual }, 
+    RArr { argt = arg_expected; rest = rest_expected } ->
+      subtype arg_expected arg_actual; 
+      subtype rest_actual rest_expected
+  | RList t_actual_elem, RList t_expected_elem ->
+      subtype t_actual_elem t_expected_elem
+  | RDist t_actual_elem, RDist t_expected_elem ->
+      subtype t_actual_elem t_expected_elem
+  | RProd map_actual, RProd map_expected ->
+      subtype_map map_actual map_expected
+  | RSum map_actual, RSum map_expected ->
+      subtype_map map_actual map_expected
+  | RPolylist, RPolylist | RPolylist, RList _ -> ()   
+  | _, _ -> error ()
 
 let rec unify t1 t2 =
   let error () = raise (E (Xtype_mismatch { expected = t1; found = t2 })) in
@@ -72,17 +232,7 @@ let rec unify t1 t2 =
   | Tlist t1, Tlist t2 -> list (unify t1 t2)
   | Tpolylist, Tpolylist -> polylist
   | Tlist t, Tpolylist | Tpolylist, Tlist t -> list t
-  | Tbase _, _
-  | _, Tbase _
-  | Tarr _, _
-  | _, Tarr _
-  | Tsum _, _
-  | _, Tsum _
-  | Tprod _, _
-  | _, Tprod _
-  | Tdist _, _
-  | _, Tdist _ ->
-      error ()
+  | _, _ -> error ()
 
 let syn_prim_t prim arg_types =
   let open Prim.Op in
@@ -90,209 +240,182 @@ let syn_prim_t prim arg_types =
   match (prim, List.map arg_types ~f:Typ.out) with
   | Neg, [ Tbase Bint ] -> Typ.base Bint
   | Neg, [ Tbase Bfloat ] -> Typ.base Bfloat
-  | Neg, _ -> err ()
   | Sqrt, [ Tbase Bfloat ] -> Typ.base Bfloat
-  | Sqrt, _ -> err ()
   | Plus, [ Tbase Bint; Tbase Bint ] -> Typ.base Bint
   | Plus, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.base Bfloat
-  | Plus, _ -> err ()
   | Minus, [ Tbase Bint; Tbase Bint ] -> Typ.base Bint
   | Minus, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.base Bfloat
-  | Minus, _ -> err ()
   | Times, [ Tbase Bint; Tbase Bint ] -> Typ.base Bint
   | Times, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.base Bfloat
-  | Times, _ -> err ()
   | Div, [ Tbase Bint; Tbase Bint ] -> Typ.base Bint
   | Div, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.base Bfloat
-  | Div, _ -> err ()
   | Mod, [ Tbase Bint; Tbase Bint ] -> Typ.base Bint
   | Mod, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.base Bfloat
-  | Mod, _ -> err ()
-  | Lt, [ Tbase Bint; Tbase Bint ] -> Typ.bool
-  | Lt, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.bool
-  | Lt, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
-  | Lt, _ -> err ()
-  | Lte, [ Tbase Bint; Tbase Bint ] -> Typ.bool
-  | Lte, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.bool
-  | Lte, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
-  | Lte, _ -> err ()
-  | Gt, [ Tbase Bint; Tbase Bint ] -> Typ.bool
-  | Gt, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.bool
-  | Gt, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
-  | Gt, _ -> err ()
-  | Gte, [ Tbase Bint; Tbase Bint ] -> Typ.bool
-  | Gte, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.bool
-  | Gte, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
-  | Gte, _ -> err ()
-  | Eq, [ Tbase Bint; Tbase Bint ] -> Typ.bool
-  | Eq, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.bool
-  | Eq, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
-  | Eq, _ -> err ()
-  | Neq, [ Tbase Bint; Tbase Bint ] -> Typ.bool
-  | Neq, [ Tbase Bfloat; Tbase Bfloat ] -> Typ.bool
-  | Neq, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
-  | Neq, _ -> err ()
+  | Lt, [ Tbase Bint; Tbase Bint ] | Lt, [ Tbase Bfloat; Tbase Bfloat ] | Lt, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
+  | Lte, [ Tbase Bint; Tbase Bint ] | Lte, [ Tbase Bfloat; Tbase Bfloat ] | Lte, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
+  | Gt, [ Tbase Bint; Tbase Bint ] | Gt, [ Tbase Bfloat; Tbase Bfloat ] | Gt, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
+  | Gte, [ Tbase Bint; Tbase Bint ] | Gte, [ Tbase Bfloat; Tbase Bfloat ] | Gte, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
+  | Eq, [ Tbase Bint; Tbase Bint ] | Eq, [ Tbase Bfloat; Tbase Bfloat ] | Eq, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
+  | Neq, [ Tbase Bint; Tbase Bint ] | Neq, [ Tbase Bfloat; Tbase Bfloat ] | Neq, [ Tbase Bstring; Tbase Bstring ] -> Typ.bool
   | Concat, [ Tbase Bstring; Tbase Bstring ] -> Typ.base Bstring
-  | Concat, _ -> err ()
-  | Tostring, [ Tbase Bint ] -> Typ.base Bstring
-  | Tostring, [ Tbase Bfloat ] -> Typ.base Bstring
-  | Tostring, _ -> err ()
+  | Tostring, [ Tbase Bint ] | Tostring, [ Tbase Bfloat ] -> Typ.base Bstring
   | Tofloat, [ Tbase Bint ] -> Typ.base Bfloat
-  | Tofloat, _ -> err ()
   | Cons, [ t1; t2 ] -> unify (Typ.list (Typ.into t1)) (Typ.into t2)
-  | Cons, _ -> err ()
   | Sin, [ Tbase Bfloat ] -> Typ.base Bfloat
-  | Sin, _ -> err ()
+  | _ -> err ()
 
 let dist_type dist =
-  let open Prim.Dist in
-  let t_int = Typ.base Bint in
-  let t_float = Typ.base Bfloat in
-  let t_prod l =
+  let open RefinementType in
+  let v_float = mk_v_expr Typ.Bfloat in
+  let v_int = mk_v_expr Typ.Bint in
+
+  let prob_p = Boolean.mk_and z3_ctx [Arithmetic.mk_ge z3_ctx v_float (mk_real "0.0"); Arithmetic.mk_le z3_ctx v_float (mk_real "1.0")] in
+  let pos_p = Arithmetic.mk_gt z3_ctx v_float (mk_real "0.0") in
+  let ge0_f_p = Arithmetic.mk_ge z3_ctx v_float (mk_real "0.0") in
+  let ge0_i_p = Arithmetic.mk_ge z3_ctx v_int (mk_int "0") in
+
+  let r_int = RBase (Typ.Bint, true_pred) in
+  let r_int_ge0 = RBase (Typ.Bint, ge0_i_p) in
+  let r_float = RBase (Typ.Bfloat, true_pred) in
+  let r_prob = RBase (Typ.Bfloat, prob_p) in
+  let r_pos_float = RBase (Typ.Bfloat, pos_p) in
+  let r_ge0_float = RBase (Typ.Bfloat, ge0_f_p) in
+
+  let r_prod_list l =
     let f (s, t) = (Label.of_string s, t) in
-    Typ.prod (Label.Map.of_alist_exn (List.map ~f l))
+    RProd (Label.Map.of_alist_exn (List.map ~f l))
   in
+
   match dist with
-  | Dbinomial -> (t_prod [ ("p", t_float); ("n", t_int) ], t_int)
-  | Dbernoulli -> (t_float, t_int)
-  | Dcategorical -> (Typ.list t_float, t_int)
-  | Duniform_int -> (t_prod [ ("a", t_int); ("b", t_int) ], t_int)
-  | Dnormal -> (t_prod [ ("mu", t_float); ("sigma", t_float) ], t_float)
-  | Duniform -> (t_prod [ ("a", t_float); ("b", t_float) ], t_float)
-  | Dexponential -> (t_float, t_float)
-  | Dgamma -> (t_prod [ ("shape", t_float); ("scale", t_float) ], t_float)
-  | Dbeta -> (t_prod [ ("a", t_float); ("b", t_float) ], t_float)
+  | Prim.Dist.Dbinomial -> (r_prod_list [ ("p", r_prob); ("n", r_int_ge0) ], r_int) 
+  | Dbernoulli -> (r_prob, r_int)
+  | Dcategorical -> (RList r_ge0_float, r_int)
+  | Duniform_int -> (r_prod_list [ ("a", r_int); ("b", r_int) ], r_int) 
+  | Dnormal -> (r_prod_list [ ("mu", r_float); ("sigma", r_pos_float) ], r_float) 
+  | Duniform -> (r_prod_list [ ("a", r_float); ("b", r_float) ], r_float)  
+  | Dexponential -> (r_pos_float, r_float)
+  | Dgamma -> (r_prod_list [ ("shape", r_pos_float); ("scale", r_pos_float) ], r_float)
+  | Dbeta -> (r_prod_list [ ("a", r_pos_float); ("b", r_pos_float) ], r_float)
 
-let rec syn_t gamma liquid_env e =
-  let open RefinedTyp in
-
+let rec syn_r gamma e =
+  let error () = raise (E TypeMismatch) in
   let lookup x = match Map.find gamma x with Some t -> t | None -> raise (E (Xvar_not_found x)) in
   let bind l =
-    let f gamma (x, t) = Map.add_exn gamma ~key:x ~data:t in
+    let f gamma (x, t) = Map.set gamma ~key:x ~data:t in
     List.fold ~f l ~init:gamma
   in
-  
-  let v_expr = Expr.mk_const z3_ctx v_sym (Arithmetic.Real.mk_sort z3_ctx) in
-  let true_pred = Boolean.mk_true z3_ctx in
 
   match Exp.out e with
-  | Evar x -> 
-      let base_t = match Map.find gamma x with Some t -> t | None -> raise (E (Xvar_not_found x)) in
-      let refinement = Map.find liquid_env x with Some t -> t | None -> raise (E (Xvar_refined_not_found x)) in
-      { base = base_t; pred = refinement }
+  | Evar x -> lookup x
 
   | Econst c ->
-      let base_t = Typ.base (match c with Cint _ -> Typ.Bint | Cfloat _ -> Typ.Bfloat | Cstring _ -> Typ.Bstring) in
-      let pred = match c with
-        | Cfloat f -> 
-            let f_val = Arithmetic.Real.mk_numeral_s z3_ctx (Float.to_string f) in
-            Boolean.mk_eq z3_ctx v_expr f_val
-        | Cint n ->
-            let n_val = Arithmetic.Integer.mk_numeral_i z3_ctx n in
-            Boolean.mk_eq z3_ctx v_expr n_val
-        | _ -> true_pred (* we don't refine string constants *)
-      in
-      { base = base_t; pred = pred }
+      let base_t = match c with Cint _ -> Typ.Bint | Cfloat _ -> Typ.Bfloat | Cstring _ -> Typ.Bstring in
+      let pred = match c with 
+        | Cint n -> Boolean.mk_eq z3_ctx (mk_int (Int.to_string n)) (mk_v_expr Typ.Bint) 
+        | Cfloat f -> Boolean.mk_eq z3_ctx (mk_real (Float.to_string f)) (mk_v_expr Typ.Bfloat) 
+        | Cstring _ -> true_pred
+      in RBase (base_t, pred)
 
   | Elam { argv; argt; body } ->
-      (* We assign a Liquid Variable kappa to the argument *)
-      let kappa = mk_kappa () in
-      let z3_argv = Expr.mk_const_s z3_ctx (Exp.Var.to_string argv) (Arithmetic.Real.mk_sort z3_ctx) in
-      let kappa_pred = FuncDecl.apply kappa [z3_argv] in
-      
-      let gamma' = Map.set gamma ~key:argv ~data:argt in
-      let l_env' = Map.set liquid_env ~key:argv ~data:kappa_pred in
-      
-      let body_res = syn_t gamma' l_env' body in
-      { base = Typ.arr ~argt ~rest:res.base; pred = true_pred } 
-      (* TODO: check it's true pred or not! *)
-
+      let argt_refined = typ_to_unknown argt in
+      let rest = syn_r (bind [ (argv, argt_refined) ]) body in
+      RArr { argt = argt_refined; rest }
+  
   | Eapp { func; arg } ->
-      let f_refined = syn_t gamma liquid_env func in
-      let a_refined = syn_t gamma liquid_env arg in
-      let argt, rest =
-        match Typ.out f_refined.base with
-        | Typ.Tarr { argt; rest } -> (argt, rest)
-        | t -> raise (E (Xnot_an_arrow (Typ.into t)))
-      in
-      let _ = unify argt a_refined.base in
-      let _ = add_vc a_refined.pred f_refined.pred in
-      { base = rest; pred = true_pred }
-      
+      let funct_refined = syn_r gamma func in
+      let argt_refined = syn_r gamma arg in
+      (match funct_refined with
+      | RArr { argt; rest } ->
+          subtype argt_refined argt; 
+          rest
+      | _ -> error ())
+
   | Eprimapp { prim; args } ->
-      let arg_types =
-        let f = syn_t gamma in
-        List.map args ~f
-      in
-      syn_prim_t prim arg_types
+      let arg_types = List.map args ~f:(fun e -> strip_refinements (syn_r gamma e)) in
+      typ_to_bottom (syn_prim_t prim arg_types)
+
   | Einj { con; typ; arg } ->
-      let arg_typ = syn_t gamma arg in
-      let () =
-        match Map.find typ con with
-        | Some t ->
-            let _ = unify t arg_typ in
-            ()
+      let argt_refined = syn_r gamma arg in
+      let () = match Map.find typ con with
+        | Some t_unrefined -> let _ = unify t_unrefined (strip_refinements argt_refined) in ()
         | None -> raise (E (Xlabel_missing { label = con; typ = Typ.sum typ }))
       in
-      Typ.sum typ
+      let refined_sum_map = Map.mapi typ ~f:(fun ~key ~data:branch_unrefined_t ->
+            if (Poly.(=) key con) then argt_refined else typ_to_bottom branch_unrefined_t)
+      in RSum refined_sum_map
+  
   | Ecase { arg; cases; typ } ->
-      let arg_typ = syn_t gamma arg in
-      begin match Typ.out arg_typ with
-      | Typ.Tsum lmap ->
-          let types =
-            let f ~key ~data types =
+      let argt_refined = syn_r gamma arg in
+      (match argt_refined with
+      | RSum lmap ->
+          let branch_types = Map.fold lmap ~init:[] ~f:(fun ~key ~data types ->
               match Map.find cases key with
-              | Some (x, e) ->
-                  let t = syn_t (bind [ (x, data) ]) e in
-                  t :: types
-              | None -> raise (E (Xcase_missing { lable = key; typ = arg_typ }))
-            in
-            Map.fold lmap ~f ~init:(match typ with None -> [] | Some t -> [ t ])
+              | Some (x, e) -> (syn_r (bind [ (x, data) ]) e) :: types
+              | None -> raise (E (Xcase_missing { lable = key; typ = strip_refinements argt_refined })))
           in
-          begin match types with
+          let final_types = match typ with None -> branch_types | Some t -> (typ_to_top t) :: branch_types in
+          (match final_types with
           | [] -> raise (E Xcase_type_missing)
-          | typ :: types -> List.fold ~init:typ ~f:unify types
-          end
-      | _ -> raise (E (Xnot_sum arg_typ))
-      end
-  | Eprod comps -> Typ.prod @@ Map.map comps ~f:(syn_t gamma)
-  | Eproj { comp; arg } -> (
-      let arg_typ = syn_t gamma arg in
-      match Typ.out arg_typ with
-      | Typ.Tprod lmap -> begin
-          match Map.find lmap comp with
+          | first :: rest -> List.fold rest ~init:first ~f:union)
+      | _ -> raise (E (Xnot_sum (strip_refinements argt_refined))))
+  
+  | Eprod comps -> RProd (Map.map comps ~f:(syn_r gamma))
+
+  | Eproj { comp; arg } -> 
+      let argt_refined = syn_r gamma arg in
+      (match argt_refined with
+      | RProd lmap -> (match Map.find lmap comp with
           | Some t -> t
-          | None -> raise (E (Xlabel_missing { label = comp; typ = arg_typ }))
-        end
-      | _ -> raise (E (Xnot_prod arg_typ)))
+          | None -> raise (E (Xlabel_missing { label = comp; typ = strip_refinements argt_refined })))
+      | _ -> raise (E (Xnot_prod (strip_refinements argt_refined))))
+  
   | Elet { e1; x; e2 } ->
-      let t1 = syn_t gamma e1 in
-      syn_t (bind [ (x, t1) ]) e2
-  | Enil None -> Typ.polylist
-  | Enil (Some t) -> Typ.list t
+      let t1 = syn_r gamma e1 in
+      syn_r (bind [ (x, t1) ]) e2
+  
+  | Enil None -> RPolylist
+  | Enil (Some t) -> RList (typ_to_top t)
+
   | Econs { head; tail } ->
-      let t_head = syn_t gamma head in
-      let t_tail = syn_t gamma tail in
-      unify (Typ.list t_head) t_tail
+      let t_head = syn_r gamma head in
+      let t_tail = syn_r gamma tail in
+      union (RList t_head) t_tail
+
   | Elrec { arg; base; headv; recv; step } ->
-      let t_arg = syn_t gamma arg in
-      begin match Typ.out t_arg with
-      | Tlist t_elem ->
-          let t_base = syn_t gamma base in
-          let t_step = syn_t (bind [ (headv, t_elem); (recv, t_base) ]) step in
-          unify t_base t_step
-      | _ -> raise (E (Xnot_list t_arg))
-      end
-  | Esamp { addr; dist } -> (
-      let () =
-        let addr_type = syn_t gamma addr in
-        match Typ.out addr_type with Typ.Tbase Bstring -> () | _ -> raise (E (Xnot_string addr_type))
-      in
-      let t_dist = syn_t gamma dist in
-      match Typ.out t_dist with Typ.Tdist t -> t | _ -> raise (E (Xnot_dist t_dist)))
+      let argt_refined = syn_r gamma arg in
+      (match argt_refined with
+      | RList t_elem ->
+          let t_base = syn_r gamma base in
+          let t_unknown = typ_to_unknown (strip_refinements t_base) in
+          subtype t_base t_unknown;
+          let t_step = syn_r (bind [ (headv, t_elem); (recv, t_unknown) ]) step in
+          subtype t_step t_unknown;
+          t_unknown
+      | _ -> raise (E (Xnot_list (strip_refinements argt_refined))))
+
+  | Esamp { addr; dist } -> 
+      let addr_type = strip_refinements (syn_r gamma addr) in
+      (match Typ.out addr_type with Typ.Tbase Bstring -> () | _ -> raise (E (Xnot_string addr_type)));
+      let t_dist_refined = syn_r gamma dist in
+      (match t_dist_refined with RDist t -> t | _ -> raise (E (Xnot_dist (strip_refinements t_dist_refined))))
+
   | Edist dist ->
-      let argt, rest = dist_type dist in
-      Typ.arr ~argt ~rest:(Typ.dist rest)
+      let arg_refined, res_refined = dist_type dist in
+      RArr { argt = arg_refined; rest = RDist res_refined }
+
+let syn_t gamma e =
+  vcs := []; 
+  Solver.reset z3_solver;
+
+  let t = syn_r gamma e in
+
+  Solver.add z3_solver !vcs;
+  
+  match Solver.check z3_solver [] with
+  | SATISFIABLE -> strip_refinements t
+  | UNSATISFIABLE -> raise (E Xrefinement_unsat)
+  | UNKNOWN -> 
+      raise (E (Xz3_error "Z3 was unable to determine satisfiability (UNKNOWN)"))
 
 let type_exp e =
   try syn_t Exp.Var.Map.empty e
