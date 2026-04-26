@@ -384,7 +384,7 @@ let rec syn_r gamma e =
       syn_r (bind [ (x, t1) ]) e2
   
   | Enil None -> RPolylist
-  | Enil (Some t) -> RList (typ_to_top t)
+  | Enil (Some t) -> RList (typ_to_bottom t)
 
   | Econs { head; tail } ->
       let t_head = syn_r gamma head in
